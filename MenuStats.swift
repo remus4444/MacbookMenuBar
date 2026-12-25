@@ -11,6 +11,7 @@ import ServiceManagement
 let updateInterval: TimeInterval = 2      // seconds between readings
 let historyLength = 60                    // readings kept per graph (60 x 2 s = 2 min)
 let miniGraphWidth: CGFloat = 30
+let appLimit = 5                          // apps listed in each dropdown
 let temperatureRange: ClosedRange<Double> = 30...100   // graph scale in °C
 
 // Colour order: R, G, B, C, Y, M, then the same again with dashed lines.
@@ -491,7 +492,7 @@ final class Sampler {
                 flow = abs(watts) < 0.05 ? "Idle" : wattsText(abs(watts)) + (watts > 0 ? " charging" : " discharging")
             }
             return [
-                ("Charge", percentText(b.charge)),
+                ("SoC", percentText(b.charge)),
                 ("Power draw", wattsText(power.latest)),
                 ("Battery", flow),
                 b.pluggedIn ? ("Charger input", wattsText(adapterWatts)) : ("Recent peak draw", wattsText(power.peak)),
@@ -505,25 +506,130 @@ final class Sampler {
 // MARK: - Top apps
 
 enum TopApps {
-    static func heading(for metric: Metric) -> String {
+    // nil means macOS can't rank apps by this metric, so the dropdown leaves the list out.
+    static func heading(for metric: Metric) -> String? {
         switch metric {
+        case .cpu: return "Top apps by CPU"
         case .memory: return "Top apps by memory"
+        case .gpu: return gpuIsRankable ? "Top apps by GPU" : nil
         case .network: return "Top apps by network"
-        default: return "Top apps by CPU"
+        case .temperature: return nil
+        case .battery: return "Top apps by energy impact"
         }
     }
 
-    // Slow (runs a system tool), so call it off the main thread.
-    static func fetch(for metric: Metric, limit: Int = 5) -> [(String, String)] {
-        if metric == .network {
-            let output = run("/usr/bin/nettop", ["-P", "-x", "-L", "2", "-s", "1", "-J", "bytes_in,bytes_out"])
-            return parseNettop(output).prefix(limit).map { ($0.0, rateText($0.1)) }
+    // Slow (runs a system tool or waits between two readings), so call it off the main thread.
+    static func fetch(for metric: Metric, limit: Int = appLimit) -> [(String, String)] {
+        let ranked: [(String, Double)]
+        let format: (Double) -> String
+        switch metric {
+        case .cpu, .memory:
+            let byMemory = metric == .memory
+            ranked = parsePS(run("/bin/ps", ["-Axo", "pcpu=,rss=,comm="]), byMemory: byMemory)
+            format = byMemory ? bytesText : { String(format: "%.1f%%", $0) }
+        case .gpu:
+            ranked = gpuUse()
+            format = { String(format: "%.1f%%", $0) }
+        case .network:
+            ranked = parseNettop(run("/usr/bin/nettop", ["-P", "-x", "-L", "2", "-s", "1", "-J", "bytes_in,bytes_out"]))
+            format = { rateText($0) }
+        case .battery:
+            ranked = parseTop(run("/usr/bin/top", ["-l", "2", "-s", "1", "-n", "40", "-o", "power", "-stats", "pid,power"]),
+                              names: appNames())
+            format = { String(format: "%.1f", $0) }
+        case .temperature:
+            return []
         }
-        let output = run("/bin/ps", ["-Axo", "pcpu=,rss=,comm="])
-        let byMemory = metric == .memory
-        return parsePS(output, byMemory: byMemory).prefix(limit).map {
-            ($0.0, byMemory ? bytesText($0.1) : String(format: "%.1f%%", $0.1))
+        return ranked.prefix(limit).map { ($0.0, format($0.1)) }
+    }
+
+    private static func appNames() -> [Int: String] {
+        var names: [Int: String] = [:]
+        for line in run("/bin/ps", ["-Axo", "pid=,comm="]).split(separator: "\n") {
+            let parts = line.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+            guard parts.count == 2, let pid = Int(parts[0]) else { continue }
+            names[pid] = appName(parts[1].trimmingCharacters(in: .whitespaces))
         }
+        return names
+    }
+
+    private static func ranked(_ values: [Int: Double], names: [Int: String]) -> [(String, Double)] {
+        var totals: [String: Double] = [:]
+        for (pid, value) in values where value > 0 {
+            guard let name = pid == 0 ? "kernel_task" : names[pid] else { continue }
+            totals[name, default: 0] += value
+        }
+        return totals.map { ($0.key, $0.value) }.sorted { $0.1 > $1.1 }
+    }
+
+    // Energy impact, the same kind of score Activity Monitor shows. top's first
+    // sample is always zero, so only the last one counts.
+    static func parseTop(_ text: String, names: [Int: String]) -> [(String, Double)] {
+        var values: [Int: Double] = [:]
+        var inTable = false
+        for line in text.split(separator: "\n") {
+            let parts = line.split(separator: " ", omittingEmptySubsequences: true)
+            if parts.first == "PID" {
+                values = [:]
+                inTable = true
+            } else if inTable, parts.count == 2, let pid = Int(parts[0].filter { $0.isNumber }), let power = Double(parts[1]) {
+                values[pid] = power
+            } else {
+                inTable = false
+            }
+        }
+        return ranked(values, names: names)
+    }
+
+    // Some graphics drivers don't report GPU time per app.
+    private static let gpuIsRankable = gpuTimes().values.contains { $0 > 0 }
+
+    private static func gpuUse() -> [(String, Double)] {
+        let start = ProcessInfo.processInfo.systemUptime
+        let before = gpuTimes()
+        Thread.sleep(forTimeInterval: 1)
+        let after = gpuTimes()
+        let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1_000_000_000
+        var percent: [Int: Double] = [:]
+        for (pid, time) in after {
+            if let earlier = before[pid], time > earlier { percent[pid] = (time - earlier) / elapsed * 100 }
+        }
+        return ranked(percent, names: appNames())
+    }
+
+    // Nanoseconds of GPU time per process, from the graphics driver's registry entries.
+    private static func gpuTimes() -> [Int: Double] {
+        var iterator: io_iterator_t = 0
+        guard IOServiceGetMatchingServices(0, IOServiceMatching("IOAccelerator"), &iterator) == KERN_SUCCESS else { return [:] }
+        defer { IOObjectRelease(iterator) }
+        var times: [Int: Double] = [:]
+        while true {
+            let service = IOIteratorNext(iterator)
+            if service == 0 { break }
+            defer { IOObjectRelease(service) }
+            var clients: io_iterator_t = 0
+            guard IORegistryEntryGetChildIterator(service, "IOService", &clients) == KERN_SUCCESS else { continue }
+            defer { IOObjectRelease(clients) }
+            while true {
+                let client = IOIteratorNext(clients)
+                if client == 0 { break }
+                defer { IOObjectRelease(client) }
+                func property(_ key: String) -> Any? {
+                    return IORegistryEntryCreateCFProperty(client, key as CFString, kCFAllocatorDefault, 0)?.takeRetainedValue()
+                }
+                // Looks like "pid 161, WindowServer"
+                guard let creator = property("IOUserClientCreator") as? String, creator.hasPrefix("pid "),
+                      let pid = Int(creator.dropFirst(4).prefix { $0.isNumber }) else { continue }
+                if let time = property("accumulatedGPUTime") as? NSNumber {
+                    times[pid, default: 0] += time.doubleValue
+                } else if let usage = property("AppUsage") as? [[String: Any]] {
+                    for entry in usage {
+                        times[pid, default: 0] += (entry["accumulatedGPUTime"] as? NSNumber)?.doubleValue ?? 0
+                    }
+                }
+            }
+        }
+        return times
     }
 
     static func parsePS(_ text: String, byMemory: Bool) -> [(String, Double)] {
@@ -710,12 +816,10 @@ func menuBarImage(for metric: Metric, sampler: Sampler, appearance: NSAppearance
 
 final class PanelView: NSView {
     static let width: CGFloat = 300
-    private static let detailRows = 6
-    private static let appRows = 5
-    static let height: CGFloat = 40 + 110 + 26 + CGFloat(detailRows) * 18 + 28 + CGFloat(appRows) * 18 + 50
+    private static let maxDetailRows = 6
 
     let sampler: Sampler
-    var metric: Metric = .cpu
+    var metric: Metric = .cpu { didSet { resize() } }
     var apps: [(String, String)]?
     let loginButton = NSButton(checkboxWithTitle: "Open at login", target: nil, action: nil)
     let monitorButton = NSButton(title: "Activity Monitor", target: nil, action: nil)
@@ -725,11 +829,7 @@ final class PanelView: NSView {
 
     init(sampler: Sampler) {
         self.sampler = sampler
-        super.init(frame: NSRect(x: 0, y: 0, width: PanelView.width, height: PanelView.height))
-        let y = PanelView.height - 36
-        loginButton.frame = NSRect(x: 12, y: y, width: 110, height: 24)
-        monitorButton.frame = NSRect(x: 122, y: y, width: 112, height: 24)
-        quitButton.frame = NSRect(x: 236, y: y, width: 54, height: 24)
+        super.init(frame: NSRect(x: 0, y: 0, width: PanelView.width, height: 100))
         for button in [loginButton, monitorButton, quitButton] {
             button.controlSize = .small
             button.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
@@ -737,6 +837,19 @@ final class PanelView: NSView {
         }
         monitorButton.bezelStyle = .rounded
         quitButton.bezelStyle = .rounded
+        resize()
+    }
+
+    // The dropdown is only as tall as the open metric needs.
+    private func resize() {
+        let rows = min(PanelView.maxDetailRows, sampler.details(for: metric).count)
+        let appSpace: CGFloat = TopApps.heading(for: metric) == nil ? 0 : 30 + CGFloat(appLimit) * 18
+        let height = 176 + CGFloat(rows) * 18 + appSpace + 50
+        setFrameSize(NSSize(width: PanelView.width, height: height))
+        let y = height - 36
+        loginButton.frame = NSRect(x: 12, y: y, width: 110, height: 24)
+        monitorButton.frame = NSRect(x: 122, y: y, width: 112, height: 24)
+        quitButton.frame = NSRect(x: 236, y: y, width: 54, height: 24)
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -796,10 +909,11 @@ final class PanelView: NSView {
                      font: body, color: .labelColor, align: .right)
             y += 18
         }
-        for (name, value) in sampler.details(for: metric).prefix(PanelView.detailRows) { row(name, value) }
+        for (name, value) in sampler.details(for: metric).prefix(PanelView.maxDetailRows) { row(name, value) }
 
+        guard let heading = TopApps.heading(for: metric) else { return }
         y += 10
-        drawText(TopApps.heading(for: metric), in: NSRect(x: 14, y: y, width: inner, height: 17), font: bold, color: .labelColor)
+        drawText(heading, in: NSRect(x: 14, y: y, width: inner, height: 17), font: bold, color: .labelColor)
         y += 20
         if let apps = apps {
             if apps.isEmpty { row("Nothing active right now", "") }
@@ -842,7 +956,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let controller = NSViewController()
         controller.view = panel
         popover.contentViewController = controller
-        popover.contentSize = panel.frame.size
         popover.behavior = .transient
         popover.animates = false
 
@@ -873,6 +986,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         panel.metric = metric
         panel.apps = nil
+        popover.contentSize = panel.frame.size
         panel.loginButton.state = SMAppService.mainApp.status == .enabled ? .on : .off
         panel.needsDisplay = true
         NSApp.activate(ignoringOtherApps: true)
@@ -882,7 +996,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshApps() {
         let metric = panel.metric
-        guard fetching != metric else { return }
+        guard TopApps.heading(for: metric) != nil, fetching != metric else { return }
         fetching = metric
         DispatchQueue.global(qos: .utility).async {
             let apps = TopApps.fetch(for: metric)
