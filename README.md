@@ -4,11 +4,12 @@ A repository for custom menu bar modules used for my macbook.
 
 ## MenuStats: Silk Wave
 
-Live system stats in the macOS menu bar, styled after the glowing waves of the PS3 and PSP menus.
+Live system stats in the macOS menu bar, with glowing graphs and frosted glass dropdowns
+inspired by the PS3 and PSP menus.
 
 ![Silk Wave menu bar displays above the CPU, network and battery dropdowns](docs/silk-wave.png)
 
-*Drawn by the app itself with sample readings. The menu bar strip is enlarged.*
+*Drawn with the app's own code and sample readings. The background and blur are simulated, and the menu bar strip is enlarged.*
 
 ### Displays
 
