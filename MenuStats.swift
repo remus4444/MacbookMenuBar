@@ -14,7 +14,7 @@ let miniGraphWidth: CGFloat = 34
 let appLimit = 5                          // apps listed in each dropdown
 let temperatureRange: ClosedRange<Double> = 30...100   // graph scale in °C
 
-// Colour order: R, G, B, C, Y, M, then the same again with dashed lines.
+// Colour order: R, G, B, C, Y, M.
 // Slightly lightened so blue stays readable on a dark menu bar.
 let palette: [NSColor] = [
     NSColor(srgbRed: 1.00, green: 0.27, blue: 0.23, alpha: 1),
@@ -45,13 +45,11 @@ enum Metric: String, CaseIterable {
 final class Series {
     let name: String
     let color: NSColor
-    let dashed: Bool
     private(set) var values: [Double?] = []
 
     init(_ name: String, index: Int) {
         self.name = name
         self.color = palette[index % palette.count]
-        self.dashed = (index / palette.count) % 2 == 1
     }
 
     func add(_ value: Double?) {
@@ -243,9 +241,9 @@ final class Sampler {
     let gpu = Series("GPU", index: 2)
     let down = Series("Download", index: 3)
     let up = Series("Upload", index: 4)
-    let cpuTemp = Series("CPU", index: 5)
-    let gpuTemp = Series("GPU", index: 6)
-    let power = Series("Power draw", index: 7)
+    let cpuTemp = Series("CPU", index: 0)   // red and cyan: opposites, so the pair is easy to tell apart
+    let gpuTemp = Series("GPU", index: 3)
+    let power = Series("Power draw", index: 1)
 
     private(set) var userLoad: Double?
     private(set) var systemLoad: Double?
@@ -741,12 +739,11 @@ func drawText(_ text: String, in rect: NSRect, font: NSFont, color: NSColor, ali
     return width
 }
 
-func drawLine(from: NSPoint, to: NSPoint, color: NSColor, width: CGFloat = 1, dash: [CGFloat] = []) {
+func drawLine(from: NSPoint, to: NSPoint, color: NSColor, width: CGFloat = 1) {
     let line = NSBezierPath()
     line.move(to: from)
     line.line(to: to)
     line.lineWidth = width
-    if !dash.isEmpty { line.setLineDash(dash, count: dash.count, phase: 0) }
     color.setStroke()
     line.stroke()
 }
@@ -842,7 +839,6 @@ func drawSilk(_ series: [Series], in rect: NSRect, range: ClosedRange<Double>, s
             path.lineWidth = 3.5 * scale
             item.color.withAlphaComponent(0.28).setStroke()
             path.stroke()
-            if item.dashed { path.setLineDash([3 * scale, 3 * scale], count: 2, phase: 0) }
             path.lineWidth = 1.4 * scale
             item.color.setStroke()
             path.stroke()
@@ -1067,7 +1063,7 @@ final class PanelView: NSView {
         var x = align == .right ? rect.maxX - total : rect.minX
         for (i, part) in parts.enumerated() {
             drawLine(from: NSPoint(x: x, y: rect.midY), to: NSPoint(x: x + 13, y: rect.midY),
-                     color: series[i].color, width: 2.5, dash: series[i].dashed ? [3, 2] : [])
+                     color: series[i].color, width: 2.5)
             drawText(part, in: NSRect(x: x + 18, y: rect.minY, width: widths[i] + 1, height: rect.height),
                      font: font, color: Theme.value)
             x += 18 + widths[i] + 12
