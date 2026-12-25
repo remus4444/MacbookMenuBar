@@ -13,9 +13,3 @@ jobs:
         run: |
           sleep 10
           pgrep -x MenuStats
-      - name: Capture the menu bar
-        run: screencapture -x menubar.png
-      - uses: actions/upload-artifact@v4
-        with:
-          name: menubar
-          path: menubar.png
