@@ -10,7 +10,7 @@ import ServiceManagement
 
 let updateInterval: TimeInterval = 2      // seconds between readings
 let historyLength = 60                    // readings kept per graph (60 x 2 s = 2 min)
-let miniGraphWidth: CGFloat = 30
+let miniGraphWidth: CGFloat = 34
 let appLimit = 5                          // apps listed in each dropdown
 let temperatureRange: ClosedRange<Double> = 30...100   // graph scale in °C
 
@@ -696,7 +696,7 @@ enum TopApps {
     }
 }
 
-// MARK: - Drawing
+// MARK: - Graph scale
 
 func graphRange(for metric: Metric, _ series: [Series]) -> ClosedRange<Double> {
     switch metric {
@@ -713,62 +713,159 @@ func graphRange(for metric: Metric, _ series: [Series]) -> ClosedRange<Double> {
     }
 }
 
-func drawGraph(_ series: [Series], in rect: NSRect, range: ClosedRange<Double>, lineWidth: CGFloat) {
-    NSColor.labelColor.withAlphaComponent(0.10).setFill()
-    NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2).fill()
+// MARK: - Drawing helpers
 
-    let area = rect.insetBy(dx: 1, dy: 1)
-    let step = area.width / CGFloat(max(1, historyLength - 1))
-    let span = range.upperBound - range.lowerBound
+func rgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ alpha: CGFloat = 1) -> NSColor {
+    return NSColor(srgbRed: r / 255, green: g / 255, blue: b / 255, alpha: alpha)
+}
 
-    for item in series {
-        let offset = historyLength - item.values.count   // newest reading at the right edge
-        var segments: [[NSPoint]] = [[]]
-        for (i, value) in item.values.enumerated() {
-            guard let value = value else {
-                if !segments[segments.count - 1].isEmpty { segments.append([]) }
-                continue
-            }
-            let fraction = min(1, max(0, (value - range.lowerBound) / span))
-            segments[segments.count - 1].append(
-                NSPoint(x: area.minX + CGFloat(i + offset) * step, y: area.minY + CGFloat(fraction) * area.height))
+// Single line of text, centred vertically on its capital letters so every font lines up.
+@discardableResult
+func drawText(_ text: String, in rect: NSRect, font: NSFont, color: NSColor, align: NSTextAlignment = .left) -> CGFloat {
+    let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+    var shown = text
+    var width = (shown as NSString).size(withAttributes: attributes).width
+    while width > rect.width + 0.5, shown.count > 2 {
+        shown = String(shown.dropLast(shown.hasSuffix("…") ? 2 : 1)) + "…"
+        width = (shown as NSString).size(withAttributes: attributes).width
+    }
+    let x: CGFloat
+    switch align {
+    case .right: x = rect.maxX - width
+    case .center: x = rect.midX - width / 2
+    default: x = rect.minX
+    }
+    let flipped = NSGraphicsContext.current?.isFlipped ?? false
+    let baseline = rect.midY + (flipped ? font.capHeight / 2 : -font.capHeight / 2)
+    (shown as NSString).draw(with: NSRect(x: x, y: baseline, width: 0, height: 0), options: [], attributes: attributes)
+    return width
+}
+
+func drawLine(from: NSPoint, to: NSPoint, color: NSColor, width: CGFloat = 1, dash: [CGFloat] = []) {
+    let line = NSBezierPath()
+    line.move(to: from)
+    line.line(to: to)
+    line.lineWidth = width
+    if !dash.isEmpty { line.setLineDash(dash, count: dash.count, phase: 0) }
+    color.setStroke()
+    line.stroke()
+}
+
+// Vertical gradient that ignores view flipping: `start` is painted at `y0`, `end` at `y1`.
+func fillGradient(_ rect: NSRect, from start: NSColor, at y0: CGFloat, to end: NSColor, at y1: CGFloat) {
+    NSGraphicsContext.saveGraphicsState()
+    NSBezierPath(rect: rect).addClip()
+    NSGradient(starting: start, ending: end)?.draw(
+        from: NSPoint(x: rect.minX, y: y0), to: NSPoint(x: rect.minX, y: y1),
+        options: [.drawsBeforeStartingLocation, .drawsAfterEndingLocation])
+    NSGraphicsContext.restoreGraphicsState()
+}
+
+func fraction(_ value: Double, _ range: ClosedRange<Double>) -> CGFloat {
+    return CGFloat(min(1, max(0, (value - range.lowerBound) / (range.upperBound - range.lowerBound))))
+}
+
+// Unbroken runs of readings as points, newest at the right edge.
+func graphPoints(_ item: Series, in rect: NSRect, range: ClosedRange<Double>) -> [[NSPoint]] {
+    let step = rect.width / CGFloat(max(1, historyLength - 1))
+    let offset = historyLength - item.values.count
+    var runs: [[NSPoint]] = [[]]
+    for (i, value) in item.values.enumerated() {
+        guard let value = value else {
+            if !runs[runs.count - 1].isEmpty { runs.append([]) }
+            continue
         }
-        for points in segments where points.count > 1 {
-            let line = NSBezierPath()
-            line.move(to: points[0])
-            for point in points.dropFirst() { line.line(to: point) }
+        runs[runs.count - 1].append(NSPoint(x: rect.minX + CGFloat(i + offset) * step,
+                                            y: rect.minY + fraction(value, range) * rect.height))
+    }
+    return runs.filter { $0.count > 1 }
+}
 
-            if series.count == 1, let fill = line.copy() as? NSBezierPath {
-                fill.line(to: NSPoint(x: points[points.count - 1].x, y: area.minY))
-                fill.line(to: NSPoint(x: points[0].x, y: area.minY))
-                fill.close()
-                item.color.withAlphaComponent(0.30).setFill()
-                fill.fill()
+// MARK: - Theme: Silk wave
+
+enum Theme {
+    static let panelTop = rgb(38, 42, 64)
+    static let panelBottom = rgb(22, 24, 38)
+    static let label = rgb(195, 202, 232)
+    static let value = rgb(244, 246, 255)
+    static let heading = value
+    static let appName = label
+    static let rule = NSColor.white.withAlphaComponent(0.25)
+    static let menuCaption = rgb(185, 193, 226)
+    static let buttonBorder = NSColor.white.withAlphaComponent(0.45)
+    static let buttonText = value
+    static let buttonRadius: CGFloat = 12
+    static let rowSize: CGFloat = 11.5
+    static let rowsTop: CGFloat = 176
+    static let menuCaptionSize: CGFloat = 7
+    static let menuSmall: CGFloat = 8.5
+    static let menuLarge: CGFloat = 11.5
+    static let valueWidth: CGFloat = 34
+    static let rateWidth: CGFloat = 38
+    static let pairWidth: CGFloat = 48
+
+    static let checkboxFont = NSFont.systemFont(ofSize: 11, weight: .light)   // Hiragino gets clipped in a checkbox
+
+    static func font(_ size: CGFloat, bold: Bool) -> NSFont {
+        return NSFont(name: bold ? "HiraginoSans-W5" : "HiraginoSans-W3", size: size)
+            ?? NSFont.systemFont(ofSize: size, weight: bold ? .regular : .light)
+    }
+}
+
+// MARK: - Graphs
+
+func smoothPath(_ points: [NSPoint]) -> NSBezierPath {
+    let path = NSBezierPath()
+    path.lineCapStyle = .round
+    path.lineJoinStyle = .round
+    path.move(to: points[0])
+    for i in 1..<points.count {
+        let middle = (points[i - 1].x + points[i].x) / 2
+        path.curve(to: points[i], controlPoint1: NSPoint(x: middle, y: points[i - 1].y),
+                   controlPoint2: NSPoint(x: middle, y: points[i].y))
+    }
+    return path
+}
+
+// A coloured glow with a thin white core.
+func drawSilk(_ series: [Series], in rect: NSRect, range: ClosedRange<Double>, scale: CGFloat, filled: Bool) {
+    for item in series {
+        for points in graphPoints(item, in: rect, range: range) {
+            let path = smoothPath(points)
+            if filled, let area = path.copy() as? NSBezierPath {
+                area.line(to: NSPoint(x: points[points.count - 1].x, y: rect.minY))
+                area.line(to: NSPoint(x: points[0].x, y: rect.minY))
+                area.close()
+                item.color.withAlphaComponent(0.14).setFill()
+                area.fill()
             }
-            line.lineWidth = lineWidth
-            line.lineJoinStyle = .round
-            if item.dashed { line.setLineDash([3, 2], count: 2, phase: 0) }
+            path.lineWidth = 3.5 * scale
+            item.color.withAlphaComponent(0.28).setStroke()
+            path.stroke()
+            if item.dashed { path.setLineDash([3 * scale, 3 * scale], count: 2, phase: 0) }
+            path.lineWidth = 1.4 * scale
             item.color.setStroke()
-            line.stroke()
+            path.stroke()
+            path.lineWidth = 0.5 * scale
+            NSColor.white.withAlphaComponent(0.85).setStroke()
+            path.stroke()
         }
     }
 }
 
-func drawText(_ text: String, in rect: NSRect, font: NSFont, color: NSColor, align: NSTextAlignment = .left) {
-    let style = NSMutableParagraphStyle()
-    style.alignment = align
-    style.lineBreakMode = .byTruncatingTail
-    (text as NSString).draw(in: rect, withAttributes: [
-        .font: font, .foregroundColor: color, .paragraphStyle: style,
-    ])
+func drawMiniGraph(_ series: [Series], in rect: NSRect, range: ClosedRange<Double>, metric: Metric) {
+    drawLine(from: NSPoint(x: rect.minX, y: rect.minY + 0.5), to: NSPoint(x: rect.maxX, y: rect.minY + 0.5),
+             color: NSColor.labelColor.withAlphaComponent(0.3), width: 0.5)
+    drawSilk(series, in: rect.insetBy(dx: 1, dy: 1.5), range: range, scale: 1, filled: false)
 }
+
+// MARK: - Menu bar
 
 func menuBarImage(for metric: Metric, sampler: Sampler, appearance: NSAppearance) -> NSImage {
     let series = sampler.series(for: metric)
-    let small = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .medium)
-    let caption = NSFont.systemFont(ofSize: 7.5, weight: .semibold)
-    let large = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
     let height: CGFloat = 22
+    // Tinted captions only read well on a dark menu bar.
+    let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
 
     let lines: [String]
     let textWidth: CGFloat
@@ -776,35 +873,37 @@ func menuBarImage(for metric: Metric, sampler: Sampler, appearance: NSAppearance
     switch metric {
     case .network:
         lines = ["↓ " + shortRateText(series[0].latest), "↑ " + shortRateText(series[1].latest)]
-        textWidth = 37
+        textWidth = Theme.rateWidth
     case .temperature:
         lines = ["CPU " + degreesText(series[0].latest), "GPU " + degreesText(series[1].latest)]
-        textWidth = 45
+        textWidth = Theme.pairWidth
     case .battery:
         lines = ["SoC " + percentText(sampler.batteryInfo.charge), wattsText(series[0].latest)]
-        textWidth = 48
+        textWidth = Theme.pairWidth
     default:
         lines = [metric == .memory ? "MEM" : metric.title, percentText(series[0].latest)]
-        textWidth = 32
+        textWidth = Theme.valueWidth
         twoLines = false
     }
 
     let stacked = twoLines
-    let image = NSImage(size: NSSize(width: textWidth + miniGraphWidth + 3, height: height), flipped: false) { _ in
+    let image = NSImage(size: NSSize(width: textWidth + miniGraphWidth + 5, height: height), flipped: false) { _ in
         appearance.performAsCurrentDrawingAppearance {
-            if !stacked {
-                drawText(lines[0], in: NSRect(x: 0, y: 12, width: textWidth, height: 10),
-                         font: caption, color: NSColor.labelColor.withAlphaComponent(0.7))
-                drawText(lines[1], in: NSRect(x: 0, y: 0, width: textWidth, height: 14),
-                         font: large, color: .labelColor)
+            let caption = isDark ? Theme.menuCaption : NSColor.labelColor.withAlphaComponent(0.7)
+            if stacked {
+                drawText(lines[0], in: NSRect(x: 0, y: 11, width: textWidth, height: 10),
+                         font: Theme.font(Theme.menuSmall, bold: true),
+                         color: metric == .battery ? caption : .labelColor)
+                drawText(lines[1], in: NSRect(x: 0, y: 1, width: textWidth, height: 10),
+                         font: Theme.font(Theme.menuSmall, bold: true), color: .labelColor)
             } else {
-                drawText(lines[0], in: NSRect(x: 0, y: 11, width: textWidth, height: 11),
-                         font: small, color: .labelColor)
-                drawText(lines[1], in: NSRect(x: 0, y: 0, width: textWidth, height: 11),
-                         font: small, color: .labelColor)
+                drawText(lines[0], in: NSRect(x: 0, y: 13, width: textWidth, height: 8),
+                         font: Theme.font(Theme.menuCaptionSize, bold: true), color: caption)
+                drawText(lines[1], in: NSRect(x: 0, y: 1, width: textWidth, height: 12),
+                         font: Theme.font(Theme.menuLarge, bold: true), color: .labelColor)
             }
-            drawGraph(series, in: NSRect(x: textWidth + 2, y: 3, width: miniGraphWidth, height: 16),
-                      range: graphRange(for: metric, series), lineWidth: 1)
+            drawMiniGraph(series, in: NSRect(x: textWidth + 3, y: 2, width: miniGraphWidth, height: 18),
+                          range: graphRange(for: metric, series), metric: metric)
         }
         return true
     }
@@ -812,115 +911,254 @@ func menuBarImage(for metric: Metric, sampler: Sampler, appearance: NSAppearance
     return image
 }
 
+// MARK: - Dropdown controls
+
+final class OutlineButton: NSButton {
+    override func draw(_ dirtyRect: NSRect) {
+        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
+                                 xRadius: Theme.buttonRadius, yRadius: Theme.buttonRadius)
+        if isHighlighted {
+            Theme.buttonBorder.withAlphaComponent(0.35).setFill()
+            shape.fill()
+        }
+        Theme.buttonBorder.setStroke()
+        shape.stroke()
+        drawText(title, in: bounds, font: Theme.font(11, bold: false), color: Theme.buttonText, align: .center)
+    }
+}
+
+// One icon in the row that switches between metrics.
+final class TabButton: NSButton {
+    let metric: Metric
+    var isSelected = false { didSet { needsDisplay = true } }
+
+    init(metric: Metric) {
+        self.metric = metric
+        super.init(frame: .zero)
+        title = metric.title
+        isBordered = false
+        toolTip = metric.title
+        setAccessibilityLabel(metric.title)
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    private var symbol: String {
+        switch metric {
+        case .cpu: return "cpu"
+        case .memory: return "memorychip"
+        case .gpu: return "square.stack.3d.up"
+        case .network: return "arrow.up.arrow.down"
+        case .temperature: return "thermometer.medium"
+        case .battery: return "battery.75"
+        }
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let color = NSColor.white.withAlphaComponent(isSelected ? 1 : (isHighlighted ? 0.9 : 0.6))
+        let style = NSImage.SymbolConfiguration(pointSize: isSelected ? 20 : 14, weight: .light)
+            .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
+        if let icon = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(style) {
+            let frame = NSRect(x: bounds.midX - icon.size.width / 2, y: 13 - icon.size.height / 2,
+                               width: icon.size.width, height: icon.size.height)
+            NSGraphicsContext.saveGraphicsState()
+            if isSelected {
+                let glow = NSShadow()
+                glow.shadowColor = rgb(200, 212, 255, 0.9)
+                glow.shadowBlurRadius = 7
+                glow.set()
+            }
+            icon.draw(in: frame, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            NSGraphicsContext.restoreGraphicsState()
+        }
+        if isSelected {
+            let name = metric == .temperature ? "Temps" : metric.title
+            drawText(name, in: NSRect(x: 0, y: 29, width: bounds.width, height: 12),
+                     font: Theme.font(9.5, bold: true), color: Theme.value, align: .center)
+        }
+    }
+}
+
+
 // MARK: - Dropdown
 
 final class PanelView: NSView {
     static let width: CGFloat = 300
+    private static let margin: CGFloat = 16
+    private static let rowHeight: CGFloat = 18
     private static let maxDetailRows = 6
 
     let sampler: Sampler
     var metric: Metric = .cpu { didSet { resize() } }
     var apps: [(String, String)]?
+    var onSelect: ((Metric) -> Void)?
+    private let tabs = Metric.allCases.map { TabButton(metric: $0) }
     let loginButton = NSButton(checkboxWithTitle: "Open at login", target: nil, action: nil)
-    let monitorButton = NSButton(title: "Activity Monitor", target: nil, action: nil)
-    let quitButton = NSButton(title: "Quit", target: nil, action: nil)
+    let monitorButton = OutlineButton(title: "Activity Monitor", target: nil, action: nil)
+    let quitButton = OutlineButton(title: "Quit", target: nil, action: nil)
+    private let backdrop = NSView()
 
+    private var inner: CGFloat { return PanelView.width - 2 * PanelView.margin }
     override var isFlipped: Bool { return true }
 
     init(sampler: Sampler) {
         self.sampler = sampler
         super.init(frame: NSRect(x: 0, y: 0, width: PanelView.width, height: 100))
-        for button in [loginButton, monitorButton, quitButton] {
-            button.controlSize = .small
-            button.font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
-            addSubview(button)
+        appearance = NSAppearance(named: .darkAqua)
+        loginButton.controlSize = .small
+        loginButton.attributedTitle = NSAttributedString(string: "Open at login", attributes: [
+            .font: Theme.checkboxFont, .foregroundColor: Theme.value,
+        ])
+        for button in [loginButton, monitorButton, quitButton] { addSubview(button) }
+        for tab in tabs {
+            tab.target = self
+            tab.action = #selector(pick(_:))
+            addSubview(tab)
         }
-        monitorButton.bezelStyle = .rounded
-        quitButton.bezelStyle = .rounded
         resize()
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    // Colours the popover's arrow to match the panel.
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        backdrop.removeFromSuperview()
+        guard let frameView = window?.contentView?.superview else { return }
+        backdrop.frame = frameView.bounds
+        backdrop.autoresizingMask = [.width, .height]
+        backdrop.wantsLayer = true
+        backdrop.layer?.backgroundColor = Theme.panelTop.cgColor
+        frameView.addSubview(backdrop, positioned: .below, relativeTo: nil)
     }
 
     // The dropdown is only as tall as the open metric needs.
     private func resize() {
         let rows = min(PanelView.maxDetailRows, sampler.details(for: metric).count)
-        let appSpace: CGFloat = TopApps.heading(for: metric) == nil ? 0 : 30 + CGFloat(appLimit) * 18
-        let height = 176 + CGFloat(rows) * 18 + appSpace + 50
+        let appSpace: CGFloat = TopApps.heading(for: metric) == nil
+            ? 0 : 28 + CGFloat(appLimit) * PanelView.rowHeight
+        let height = Theme.rowsTop + CGFloat(rows) * PanelView.rowHeight + appSpace + 56
         setFrameSize(NSSize(width: PanelView.width, height: height))
         let y = height - 36
-        loginButton.frame = NSRect(x: 12, y: y, width: 110, height: 24)
-        monitorButton.frame = NSRect(x: 122, y: y, width: 112, height: 24)
-        quitButton.frame = NSRect(x: 236, y: y, width: 54, height: 24)
+        loginButton.frame = NSRect(x: PanelView.margin - 2, y: y, width: 110, height: 24)
+        monitorButton.frame = NSRect(x: 132, y: y, width: 106, height: 24)
+        quitButton.frame = NSRect(x: 244, y: y, width: 40, height: 24)
+        let tabWidth = PanelView.width / CGFloat(tabs.count) - 2
+        for (i, tab) in tabs.enumerated() {
+            tab.isSelected = tab.metric == metric
+            tab.frame = NSRect(x: 6 + CGFloat(i) * tabWidth, y: 10, width: tabWidth, height: 42)
+        }
     }
 
-    required init?(coder: NSCoder) { fatalError("not used") }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let inner = PanelView.width - 28
-        let body = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
-        let bold = NSFont.systemFont(ofSize: 12, weight: .semibold)
-        let tiny = NSFont.systemFont(ofSize: 10)
+    // The current reading. Metrics with two lines get a colour key beside each value.
+    private func drawHeadline(in rect: NSRect, size: CGFloat, align: NSTextAlignment) {
         let series = sampler.series(for: metric)
-        let range = graphRange(for: metric, series)
+        guard series.count > 1 else {
+            let value = metric == .battery ? wattsText(series[0].latest) : percentText(series[0].latest)
+            drawText(value, in: rect, font: Theme.font(size, bold: false), color: Theme.value, align: align)
+            return
+        }
+        let font = Theme.font(12, bold: true)
+        let parts = series.map { item -> String in
+            metric == .network ? rateText(item.latest) : item.name + " " + degreesText(item.latest)
+        }
+        let widths = parts.map { ($0 as NSString).size(withAttributes: [.font: font]).width }
+        let total = widths.reduce(0, +) + CGFloat(parts.count) * 18 + CGFloat(parts.count - 1) * 12
+        var x = align == .right ? rect.maxX - total : rect.minX
+        for (i, part) in parts.enumerated() {
+            drawLine(from: NSPoint(x: x, y: rect.midY), to: NSPoint(x: x + 13, y: rect.midY),
+                     color: series[i].color, width: 2.5, dash: series[i].dashed ? [3, 2] : [])
+            drawText(part, in: NSRect(x: x + 18, y: rect.minY, width: widths[i] + 1, height: rect.height),
+                     font: font, color: Theme.value)
+            x += 18 + widths[i] + 12
+        }
+    }
 
-        drawText(metric.title, in: NSRect(x: 14, y: 12, width: inner, height: 20),
-                 font: NSFont.systemFont(ofSize: 14, weight: .semibold), color: .labelColor)
-
-        // The graph helper expects y pointing up, so flip just this region.
-        let graph = NSRect(x: 14, y: 40, width: inner, height: 110)
+    // Runs `body` with y pointing up inside `rect`.
+    private func upright(_ rect: NSRect, _ body: () -> Void) {
         NSGraphicsContext.saveGraphicsState()
         let flip = NSAffineTransform()
-        flip.translateX(by: 0, yBy: graph.minY + graph.maxY)
+        flip.translateX(by: 0, yBy: rect.minY + rect.maxY)
         flip.scaleX(by: 1, yBy: -1)
         flip.concat()
-        drawGraph(series, in: graph, range: range, lineWidth: 1.5)
+        body()
         NSGraphicsContext.restoreGraphicsState()
+    }
 
-        let scale: String
+    private func drawScale(x: CGFloat, y: CGFloat) {
+        let top = graphRange(for: metric, sampler.series(for: metric)).upperBound
+        let text: String
         switch metric {
-        case .network: scale = rateText(range.upperBound)
-        case .temperature: scale = degreesText(range.upperBound)
-        case .battery: scale = String(format: "%.0f W", range.upperBound)
-        default: scale = "100%"
+        case .network: text = rateText(top)
+        case .temperature: text = degreesText(top)
+        case .battery: text = String(format: "%.0f W", top)
+        default: text = "100%"
         }
-        drawText(scale, in: NSRect(x: 18, y: 42, width: 100, height: 14), font: tiny, color: .secondaryLabelColor)
+        drawText(text, in: NSRect(x: x, y: y, width: 80, height: 12), font: Theme.font(9, bold: false), color: Theme.label)
+    }
 
-        // Legend and time span
-        var x: CGFloat = 14
-        if series.count > 1 {
-            for item in series {
-                let key = NSBezierPath()
-                key.move(to: NSPoint(x: x, y: 161))
-                key.line(to: NSPoint(x: x + 16, y: 161))
-                key.lineWidth = 2
-                if item.dashed { key.setLineDash([3, 2], count: 2, phase: 0) }
-                item.color.setStroke()
-                key.stroke()
-                drawText(item.name, in: NSRect(x: x + 20, y: 154, width: 60, height: 14), font: tiny, color: .labelColor)
-                x += 84
+    @objc private func pick(_ sender: TabButton) { onSelect?(sender.metric) }
+
+    private func drawTop() {
+        fillGradient(bounds, from: Theme.panelTop, at: 0, to: Theme.panelBottom, at: bounds.maxY)
+        let margin = PanelView.margin
+        drawHeadline(in: NSRect(x: margin, y: 60, width: 200, height: 26), size: 23, align: .left)
+        drawText("Last \(Int(Double(historyLength) * updateInterval / 60)) min",
+                 in: NSRect(x: margin, y: 66, width: inner, height: 16),
+                 font: Theme.font(9.5, bold: false), color: Theme.label, align: .right)
+
+        let series = sampler.series(for: metric)
+        let graph = NSRect(x: margin, y: 96, width: inner, height: 64)
+        upright(graph) {
+            // Faint echoes of the first line, drifting above it.
+            for (squash, lift, alpha) in [(0.45, 0.26, 0.14), (0.7, 0.12, 0.26)] as [(CGFloat, CGFloat, CGFloat)] {
+                for run in graphPoints(series[0], in: graph, range: graphRange(for: metric, series)) {
+                    let echo = smoothPath(run.map {
+                        NSPoint(x: $0.x, y: graph.minY + ($0.y - graph.minY) * squash + graph.height * lift)
+                    })
+                    echo.lineWidth = 0.6
+                    NSColor.white.withAlphaComponent(alpha).setStroke()
+                    echo.stroke()
+                }
+            }
+            drawSilk(series, in: graph, range: graphRange(for: metric, series), scale: 1.7, filled: series.count == 1)
+        }
+        drawScale(x: margin, y: 92)
+
+        let rule = NSBezierPath(rect: NSRect(x: margin, y: 168, width: inner, height: 0.7))
+        NSGradient(starting: NSColor.white.withAlphaComponent(0.8), ending: NSColor.white.withAlphaComponent(0.1))?
+            .draw(in: rule, angle: 0)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        drawTop()
+
+        let margin = PanelView.margin
+        let font = Theme.font(Theme.rowSize, bold: false)
+        var y = Theme.rowsTop
+        func row(_ left: String, _ right: String, _ color: NSColor) {
+            let height = PanelView.rowHeight
+            let used = drawText(right, in: NSRect(x: margin + 100, y: y, width: inner - 100, height: height),
+                                font: font, color: Theme.value, align: .right)
+            drawText(left, in: NSRect(x: margin, y: y, width: inner - used - 8, height: height), font: font, color: color)
+            y += height
+        }
+        for (name, value) in sampler.details(for: metric).prefix(PanelView.maxDetailRows) { row(name, value, Theme.label) }
+
+        if let heading = TopApps.heading(for: metric) {
+            y += 8
+            drawText(heading, in: NSRect(x: margin, y: y, width: inner, height: 18),
+                     font: Theme.font(Theme.rowSize, bold: true), color: Theme.heading)
+            y += 20
+            if let apps = apps {
+                if apps.isEmpty { row("Nothing active right now", "", Theme.appName) }
+                for (name, value) in apps { row(name, value, Theme.appName) }
+            } else {
+                row("Loading…", "", Theme.appName)
             }
         }
-        drawText("Last \(Int(Double(historyLength) * updateInterval / 60)) min",
-                 in: NSRect(x: 14, y: 154, width: inner, height: 14), font: tiny, color: .secondaryLabelColor, align: .right)
-
-        var y: CGFloat = 176
-        func row(_ left: String, _ right: String) {
-            drawText(left, in: NSRect(x: 14, y: y, width: 165, height: 17), font: body, color: .secondaryLabelColor)
-            drawText(right, in: NSRect(x: 14 + inner - 150, y: y, width: 150, height: 17),
-                     font: body, color: .labelColor, align: .right)
-            y += 18
-        }
-        for (name, value) in sampler.details(for: metric).prefix(PanelView.maxDetailRows) { row(name, value) }
-
-        guard let heading = TopApps.heading(for: metric) else { return }
-        y += 10
-        drawText(heading, in: NSRect(x: 14, y: y, width: inner, height: 17), font: bold, color: .labelColor)
-        y += 20
-        if let apps = apps {
-            if apps.isEmpty { row("Nothing active right now", "") }
-            for (name, value) in apps { row(name, value) }
-        } else {
-            row("Loading…", "")
-        }
+        drawLine(from: NSPoint(x: margin, y: bounds.height - 46.5), to: NSPoint(x: margin + inner, y: bounds.height - 46.5),
+                 color: Theme.rule)
     }
 }
 
@@ -958,6 +1196,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentViewController = controller
         popover.behavior = .transient
         popover.animates = false
+        popover.appearance = NSAppearance(named: .darkAqua)
+        panel.onSelect = { [weak self] in self?.show($0) }
 
         tick()
         let timer = Timer(timeInterval: updateInterval, repeats: true) { [weak self] _ in self?.tick() }
@@ -984,13 +1224,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             popover.performClose(nil)
             if panel.metric == metric { return }
         }
+        show(metric)
+        panel.loginButton.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        NSApp.activate(ignoringOtherApps: true)
+        popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
+    }
+
+    private func show(_ metric: Metric) {
         panel.metric = metric
         panel.apps = nil
         popover.contentSize = panel.frame.size
-        panel.loginButton.state = SMAppService.mainApp.status == .enabled ? .on : .off
         panel.needsDisplay = true
-        NSApp.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
         refreshApps()
     }
 
