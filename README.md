@@ -2,7 +2,7 @@
 A repository for custom menu bar modules used for my macbook.
 
 ## MenuStats
-Live CPU, memory, GPU, network and temperature displays, each with a mini graph.
+Live CPU, memory, GPU, network, temperature and battery displays, each with a mini graph.
 Click one for a larger graph, details and the top apps.
 
 Needs an Intel Mac on macOS 13 or later (temperature sensors use Intel names) and

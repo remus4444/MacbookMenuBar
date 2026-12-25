@@ -1,8 +1,9 @@
-// MenuStats: live CPU, memory, GPU, network and temperature displays for the menu bar.
+// MenuStats: live CPU, memory, GPU, network, temperature and battery displays for the menu bar.
 // Build with ./build.sh (needs Apple's Command Line Tools, not full Xcode).
 
 import Cocoa
 import IOKit
+import IOKit.ps
 import ServiceManagement
 
 // MARK: - Settings you may want to change
@@ -26,7 +27,7 @@ let palette: [NSColor] = [
 // MARK: - Data model
 
 enum Metric: String, CaseIterable {
-    case cpu, memory, gpu, network, temperature
+    case cpu, memory, gpu, network, temperature, battery
 
     var title: String {
         switch self {
@@ -35,6 +36,7 @@ enum Metric: String, CaseIterable {
         case .gpu: return "GPU"
         case .network: return "Network"
         case .temperature: return "Temperatures"
+        case .battery: return "Battery"
         }
     }
 }
@@ -70,6 +72,16 @@ func percentText(_ v: Double?) -> String {
 func degreesText(_ v: Double?) -> String {
     guard let v = v else { return "–" }
     return String(format: "%.0f°", v)
+}
+
+func wattsText(_ v: Double?) -> String {
+    guard let v = v else { return "–" }
+    return String(format: "%.1f W", v)
+}
+
+func minutesText(_ v: Int?) -> String {
+    guard let v = v else { return "–" }
+    return String(format: "%d:%02d", v / 60, v % 60)
 }
 
 func bytesText(_ v: Double) -> String {
@@ -155,10 +167,6 @@ final class SMC {
 
     static func decode(_ b: [UInt8], type: String) -> Double? {
         switch type {
-        case "sp78":
-            return Double(Int16(bitPattern: UInt16(b[0]) << 8 | UInt16(b[1]))) / 256
-        case "fpe2":
-            return Double(UInt16(b[0]) << 8 | UInt16(b[1])) / 4
         case "flt ":
             let bits = UInt32(b[0]) | UInt32(b[1]) << 8 | UInt32(b[2]) << 16 | UInt32(b[3]) << 24
             let v = Double(Float(bitPattern: bits))
@@ -166,7 +174,12 @@ final class SMC {
         case "ui8 ":
             return Double(b[0])
         default:
-            return nil
+            // Fixed point, such as sp78, sp96 or fpe2: the last hex digit is the number of fraction bits.
+            guard type.hasPrefix("sp") || type.hasPrefix("fp"),
+                  let last = type.last, let bits = last.hexDigitValue else { return nil }
+            let raw = UInt16(b[0]) << 8 | UInt16(b[1])
+            let value = type.hasPrefix("sp") ? Double(Int16(bitPattern: raw)) : Double(raw)
+            return value / Double(1 << bits)
         }
     }
 
@@ -193,6 +206,15 @@ final class SMC {
         return nil
     }
 
+    // Power used by the whole Mac, and power arriving from the charger, in watts.
+    func systemPower() -> Double? { return power("PSTR") }
+    func adapterPower() -> Double? { return power("PDTR") }
+
+    private func power(_ key: String) -> Double? {
+        guard let v = read(key), v > 0.1, v < 400 else { return nil }
+        return v
+    }
+
     func fanSpeeds() -> [Double] {
         return (0...3).compactMap { read("F\($0)Ac") }
     }
@@ -204,6 +226,16 @@ struct MemoryInfo {
     var used = 0.0, app = 0.0, wired = 0.0, compressed = 0.0, swap = 0.0
 }
 
+struct BatteryInfo {
+    var charge: Double?          // percent, as macOS reports it
+    var isCharging = false
+    var pluggedIn = false
+    var minutesLeft: Int?        // to empty, or to full while charging
+    var watts: Double?           // positive while charging, negative while discharging
+    var health: Double?
+    var cycles: Int?
+}
+
 final class Sampler {
     let cpu = Series("CPU", index: 0)
     let memory = Series("Memory", index: 1)
@@ -212,6 +244,7 @@ final class Sampler {
     let up = Series("Upload", index: 4)
     let cpuTemp = Series("CPU", index: 5)
     let gpuTemp = Series("GPU", index: 6)
+    let power = Series("Power draw", index: 7)
 
     private(set) var userLoad: Double?
     private(set) var systemLoad: Double?
@@ -219,6 +252,8 @@ final class Sampler {
     private(set) var totalDown = 0.0
     private(set) var totalUp = 0.0
     private(set) var fans: [Double] = []
+    private(set) var batteryInfo = BatteryInfo()
+    private(set) var adapterWatts: Double?
     let physicalMemory = Double(ProcessInfo.processInfo.physicalMemory)
 
     private let smc = SMC()
@@ -234,6 +269,7 @@ final class Sampler {
         case .gpu: return [gpu]
         case .network: return [down, up]
         case .temperature: return [cpuTemp, gpuTemp]
+        case .battery: return [power]
         }
     }
 
@@ -245,6 +281,57 @@ final class Sampler {
         cpuTemp.add(smc?.cpuTemperature())
         gpuTemp.add(smc?.gpuTemperature())
         fans = smc?.fanSpeeds() ?? []
+        batteryInfo = readBattery()
+        adapterWatts = batteryInfo.pluggedIn ? smc?.adapterPower() : nil
+        power.add(powerDraw())
+    }
+
+    // What the Mac is using, whether it runs from the battery or the charger.
+    private func powerDraw() -> Double? {
+        if let total = smc?.systemPower() { return total }
+        if let watts = batteryInfo.watts, !batteryInfo.pluggedIn { return max(0, -watts) }
+        if let input = adapterWatts { return max(0, input - (batteryInfo.watts ?? 0)) }
+        return nil
+    }
+
+    private func readBattery() -> BatteryInfo {
+        var result = BatteryInfo()
+
+        if let blob = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
+           let sources = IOPSCopyPowerSourcesList(blob)?.takeRetainedValue() as? [CFTypeRef] {
+            for source in sources {
+                guard let d = IOPSGetPowerSourceDescription(blob, source)?.takeUnretainedValue() as? [String: Any],
+                      d[kIOPSTypeKey] as? String == kIOPSInternalBatteryType else { continue }
+                if let now = d[kIOPSCurrentCapacityKey] as? Double, let full = d[kIOPSMaxCapacityKey] as? Double, full > 0 {
+                    result.charge = now / full * 100
+                }
+                result.isCharging = d[kIOPSIsChargingKey] as? Bool ?? false
+                result.pluggedIn = d[kIOPSPowerSourceStateKey] as? String == kIOPSACPowerValue
+                let key = result.isCharging ? kIOPSTimeToFullChargeKey : kIOPSTimeToEmptyKey
+                if result.isCharging || !result.pluggedIn, let minutes = d[key] as? Int, minutes > 0 {
+                    result.minutesLeft = minutes   // -1 means macOS is still estimating
+                }
+            }
+        }
+
+        let service = IOServiceGetMatchingService(0, IOServiceMatching("AppleSmartBattery"))
+        guard service != 0 else { return result }
+        defer { IOObjectRelease(service) }
+        func number(_ key: String) -> NSNumber? {
+            guard let property = IORegistryEntryCreateCFProperty(service, key as CFString, kCFAllocatorDefault, 0) else { return nil }
+            return property.takeRetainedValue() as? NSNumber
+        }
+        if let millivolts = number("Voltage"), let milliamps = number("InstantAmperage") ?? number("Amperage") {
+            // Discharge current can arrive as an unsigned number, so read it back as signed.
+            result.watts = millivolts.doubleValue / 1000 * Double(milliamps.int64Value) / 1000
+        }
+        // MaxCapacity is a percentage on newer Macs, so prefer the raw mAh value.
+        if let full = number("AppleRawMaxCapacity") ?? number("MaxCapacity"),
+           let design = number("DesignCapacity"), design.doubleValue > 0, full.doubleValue > 100 {
+            result.health = full.doubleValue / design.doubleValue * 100
+        }
+        result.cycles = number("CycleCount")?.intValue
+        return result
     }
 
     private func sampleCPU() {
@@ -397,6 +484,20 @@ final class Sampler {
                 rows.append(("Fan \(i + 1)", String(format: "%.0f rpm", rpm)))
             }
             return rows
+        case .battery:
+            let b = batteryInfo
+            var flow = "–"
+            if let watts = b.watts {
+                flow = abs(watts) < 0.05 ? "Idle" : wattsText(abs(watts)) + (watts > 0 ? " charging" : " discharging")
+            }
+            return [
+                ("Charge", percentText(b.charge)),
+                ("Power draw", wattsText(power.latest)),
+                ("Battery", flow),
+                b.pluggedIn ? ("Charger input", wattsText(adapterWatts)) : ("Recent peak draw", wattsText(power.peak)),
+                (b.isCharging ? "Time to full" : "Time left", minutesText(b.minutesLeft)),
+                ("Health", percentText(b.health) + (b.cycles.map { ", \($0) cycles" } ?? "")),
+            ]
         }
     }
 }
@@ -498,6 +599,9 @@ func graphRange(for metric: Metric, _ series: [Series]) -> ClosedRange<Double> {
         return 0...max(100_000, peak * 1.1)   // never zooms in past 100 KB/s
     case .temperature:
         return temperatureRange
+    case .battery:
+        let peak = series.compactMap { $0.peak }.max() ?? 0
+        return 0...max(30, peak * 1.1)
     default:
         return 0...100
     }
@@ -562,6 +666,7 @@ func menuBarImage(for metric: Metric, sampler: Sampler, appearance: NSAppearance
 
     let lines: [String]
     let textWidth: CGFloat
+    var twoLines = true   // two equal lines, rather than a caption over a large number
     switch metric {
     case .network:
         lines = ["↓ " + shortRateText(series[0].latest), "↑ " + shortRateText(series[1].latest)]
@@ -569,14 +674,20 @@ func menuBarImage(for metric: Metric, sampler: Sampler, appearance: NSAppearance
     case .temperature:
         lines = ["CPU " + degreesText(series[0].latest), "GPU " + degreesText(series[1].latest)]
         textWidth = 45
+    case .battery:
+        let label = sampler.batteryInfo.isCharging ? "CHG " : "BAT "
+        lines = [label + percentText(sampler.batteryInfo.charge), wattsText(series[0].latest)]
+        textWidth = 48
     default:
         lines = [metric == .memory ? "MEM" : metric.title, percentText(series[0].latest)]
         textWidth = 32
+        twoLines = false
     }
 
+    let stacked = twoLines
     let image = NSImage(size: NSSize(width: textWidth + miniGraphWidth + 3, height: height), flipped: false) { _ in
         appearance.performAsCurrentDrawingAppearance {
-            if series.count == 1 {
+            if !stacked {
                 drawText(lines[0], in: NSRect(x: 0, y: 12, width: textWidth, height: 10),
                          font: caption, color: NSColor.labelColor.withAlphaComponent(0.7))
                 drawText(lines[1], in: NSRect(x: 0, y: 0, width: textWidth, height: 14),
@@ -656,6 +767,7 @@ final class PanelView: NSView {
         switch metric {
         case .network: scale = rateText(range.upperBound)
         case .temperature: scale = degreesText(range.upperBound)
+        case .battery: scale = String(format: "%.0f W", range.upperBound)
         default: scale = "100%"
         }
         drawText(scale, in: NSRect(x: 18, y: 42, width: 100, height: 14), font: tiny, color: .secondaryLabelColor)
@@ -710,7 +822,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var fetching: Metric?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // New items appear to the left, so add in reverse to read CPU → Temperatures.
+        // New items appear to the left, so add in reverse to read CPU → Battery.
         for metric in Metric.allCases.reversed() {
             let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
             item.autosaveName = "MenuStats." + metric.rawValue
