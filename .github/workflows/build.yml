@@ -1,0 +1,15 @@
+name: Build
+on: push
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./build.sh
+      - name: Check that it stays running
+        run: |
+          sleep 10
+          pgrep -x MenuStats
