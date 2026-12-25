@@ -55,11 +55,13 @@ These settings are at the top of `MenuStats.swift`. Run `./build.sh` again after
 | `palette` | R, G, B, C, Y, M | Graph colors |
 
 Dropdown colors, fonts and text sizes are in `Theme`, further down the same file.
+To make the dropdowns more or less see-through, change the last number in `Theme.tint` (0 is clearest, 1 is solid).
 
 ### Good to know
 
 - **Power draw** is what the whole Mac is using, so it also works while plugged in.
 - **Energy impact** is macOS's own score for how much power an app uses. It isn't in watts.
+- The dropdowns are frosted glass. They turn solid if **Reduce transparency** is on in System Settings → Accessibility → Display.
 - A **–** means your Mac doesn't provide that reading.
 
 ## License

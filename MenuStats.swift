@@ -739,6 +739,15 @@ func drawText(_ text: String, in rect: NSRect, font: NSFont, color: NSColor, ali
     return width
 }
 
+// Soft dark edge behind everything drawn next, so it stays readable over bright backgrounds.
+func addLegibilityShadow() {
+    let shadow = NSShadow()
+    shadow.shadowColor = rgb(8, 10, 28, 0.7)
+    shadow.shadowBlurRadius = 2
+    shadow.shadowOffset = NSSize(width: 0, height: -0.5)
+    shadow.set()
+}
+
 func drawLine(from: NSPoint, to: NSPoint, color: NSColor, width: CGFloat = 1) {
     let line = NSBezierPath()
     line.move(to: from)
@@ -746,16 +755,6 @@ func drawLine(from: NSPoint, to: NSPoint, color: NSColor, width: CGFloat = 1) {
     line.lineWidth = width
     color.setStroke()
     line.stroke()
-}
-
-// Vertical gradient that ignores view flipping: `start` is painted at `y0`, `end` at `y1`.
-func fillGradient(_ rect: NSRect, from start: NSColor, at y0: CGFloat, to end: NSColor, at y1: CGFloat) {
-    NSGraphicsContext.saveGraphicsState()
-    NSBezierPath(rect: rect).addClip()
-    NSGradient(starting: start, ending: end)?.draw(
-        from: NSPoint(x: rect.minX, y: y0), to: NSPoint(x: rect.minX, y: y1),
-        options: [.drawsBeforeStartingLocation, .drawsAfterEndingLocation])
-    NSGraphicsContext.restoreGraphicsState()
 }
 
 func fraction(_ value: Double, _ range: ClosedRange<Double>) -> CGFloat {
@@ -781,8 +780,8 @@ func graphPoints(_ item: Series, in rect: NSRect, range: ClosedRange<Double>) ->
 // MARK: - Theme: Silk wave
 
 enum Theme {
-    static let panelTop = rgb(38, 42, 64)
-    static let panelBottom = rgb(22, 24, 38)
+    // Laid over macOS's own blur. Lower the last number to see more of what's behind.
+    static let tint = rgb(24, 28, 52, 0.2)
     static let label = rgb(195, 202, 232)
     static let value = rgb(244, 246, 255)
     static let heading = value
@@ -911,6 +910,7 @@ func menuBarImage(for metric: Metric, sampler: Sampler, appearance: NSAppearance
 
 final class OutlineButton: NSButton {
     override func draw(_ dirtyRect: NSRect) {
+        addLegibilityShadow()
         let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5),
                                  xRadius: Theme.buttonRadius, yRadius: Theme.buttonRadius)
         if isHighlighted {
@@ -951,7 +951,8 @@ final class TabButton: NSButton {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let color = NSColor.white.withAlphaComponent(isSelected ? 1 : (isHighlighted ? 0.9 : 0.6))
+        addLegibilityShadow()
+        let color = NSColor.white.withAlphaComponent(isSelected ? 1 : (isHighlighted ? 0.95 : 0.75))
         let style = NSImage.SymbolConfiguration(pointSize: isSelected ? 20 : 14, weight: .light)
             .applying(NSImage.SymbolConfiguration(paletteColors: [color]))
         if let icon = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?.withSymbolConfiguration(style) {
@@ -1016,7 +1017,7 @@ final class PanelView: NSView {
 
     required init?(coder: NSCoder) { fatalError("not used") }
 
-    // Colours the popover's arrow to match the panel.
+    // Tints the popover's blurred background, arrow included.
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         backdrop.removeFromSuperview()
@@ -1024,7 +1025,7 @@ final class PanelView: NSView {
         backdrop.frame = frameView.bounds
         backdrop.autoresizingMask = [.width, .height]
         backdrop.wantsLayer = true
-        backdrop.layer?.backgroundColor = Theme.panelTop.cgColor
+        backdrop.layer?.backgroundColor = Theme.tint.cgColor
         frameView.addSubview(backdrop, positioned: .below, relativeTo: nil)
     }
 
@@ -1096,7 +1097,6 @@ final class PanelView: NSView {
     @objc private func pick(_ sender: TabButton) { onSelect?(sender.metric) }
 
     private func drawTop() {
-        fillGradient(bounds, from: Theme.panelTop, at: 0, to: Theme.panelBottom, at: bounds.maxY)
         let margin = PanelView.margin
         drawHeadline(in: NSRect(x: margin, y: 60, width: 200, height: 26), size: 23, align: .left)
         drawText("Last \(Int(Double(historyLength) * updateInterval / 60)) min",
@@ -1127,6 +1127,7 @@ final class PanelView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        addLegibilityShadow()
         drawTop()
 
         let margin = PanelView.margin
