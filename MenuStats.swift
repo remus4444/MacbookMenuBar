@@ -675,8 +675,7 @@ func menuBarImage(for metric: Metric, sampler: Sampler, appearance: NSAppearance
         lines = ["CPU " + degreesText(series[0].latest), "GPU " + degreesText(series[1].latest)]
         textWidth = 45
     case .battery:
-        let label = sampler.batteryInfo.isCharging ? "CHG " : "BAT "
-        lines = [label + percentText(sampler.batteryInfo.charge), wattsText(series[0].latest)]
+        lines = ["SoC " + percentText(sampler.batteryInfo.charge), wattsText(series[0].latest)]
         textWidth = 48
     default:
         lines = [metric == .memory ? "MEM" : metric.title, percentText(series[0].latest)]
